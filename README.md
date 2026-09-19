@@ -21,7 +21,7 @@
 
 直接把下面这段话复制给AI
 
-> 请帮我安装这个skill， https://github.com/lzjun567/zhijun-skills/tree/main/cimidata-gzh-collect 安装好之后告诉我怎么使用。
+> 请帮我安装这个skill， https://github.com/meetingup/cimi-gzh-collect 安装好之后告诉我怎么使用。
 
 ## 怎么用
 
