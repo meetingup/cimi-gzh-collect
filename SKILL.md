@@ -111,7 +111,6 @@ Content-Type: application/json
 > 表里是**参考价**，**最终以平台的实际价格和账单为准**
 > （价目表见 <https://www.cimidata.com/api-service>）。
 > 别把这里的数字写死进成本核算——要算准确成本，看 `/api/v2/user/balance` 的余额变化；
-> 旧版文档还提供 `GET /api/v2/user/expense` 消费明细，新版文档未列，账号若仍开放可以优先用。
 
 参数、返回字段、限流、最长响应时间的完整规格见 **`references/endpoints.md`**。
 
