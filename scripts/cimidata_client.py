@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-次幂数据（CimiData）公众号采集客户端
+次幂数据（CimiData）数据采集客户端
 
 零依赖，只用 Python 标准库，Python 3.6+ 可直接运行。
+覆盖公众号、网络热榜、头条爆文、微博和抖音接口。
 
     from cimidata_client import CimidataClient
 
@@ -20,6 +21,12 @@
     # 3. 逐篇取阅读量
     data = client.article_data(article["content_url"])
     print(data["read_num"])
+
+    # 4. 其它平台
+    for item in client.hotrank(1):                  # 1=微博热榜
+        print(item["title"])
+    print(client.weibo_search("人工智能"))
+    print(client.douyin_detail("7380000000000000001"))
 
 命令行自测：
 
@@ -41,6 +48,7 @@
 * 失败不计费的错误码自动重试（策略见 RETRY_POLICY），其余一律不重试，避免重复计费
 * 每个可重试错误码都有次数上限——无上限的重试在批量采集时会把整个任务拖死
 * 主动节流：有限流的接口按 RATE_LIMITS，其余按 DEFAULT_RATE_LIMIT，批量采集不会猛发
+* 抖音/微博/热榜接口共用同一套重试和节流，翻页方法都有 max_pages 上限
 """
 
 from __future__ import annotations
@@ -61,7 +69,7 @@ DEFAULT_BASE_URL = "https://api.cimidata.com"
 # 唯一要控制的是次数和间隔：没有上限的重试在批量采集时会拖垮整个任务，
 # 所以每个码都给了明确的次数上限。想调策略改这里就行。
 RETRY_POLICY = {
-    1004: (30, 1),  # 数据这会儿还没有，等一会儿再来；再没有就当真的没有
+    1004: (60, 1),  # 数据这会儿还没有；新版文档建议等约 1 分钟，再没有就当真的没有
     1003: (2, 2),   # 链接转换失败/超时
     5300: (2, 2),   # 历史文章列表获取失败
     6021: (2, 2),   # 阅读量获取失败
@@ -70,14 +78,35 @@ RETRY_POLICY = {
 
 # 各接口的调用频率上限 -> (每秒上限, 每分钟上限)，None 表示该维度不限。
 # 客户端按这个表主动节流，正常情况不会撞到 429。
+#
+# 数据来源：新版文档明确标注的限流优先；没标注的沿用旧版文档或按 DEFAULT_RATE_LIMIT。
+# articles/data 和 articles/history 的 120 次/分钟来自旧版文档，新版只写了 3 次/秒，
+# 这里保留更保守的约束；确认平台已放开后再调大。
 RATE_LIMITS = {
+    "/api/v2/articles/current": (1, None),
     "/api/v2/articles/detail": (2, None),
     "/api/v3/articles/detail": (2, None),
     "/api/v2/articles/data":   (3, 120),
     "/api/v2/articles/history": (3, 120),
     "/api/v2/articles/data2":  (3, None),
-    "/api/v2/articles/info":   (3, None),
+    "/api/v2/articles/info":   (2, None),
     "/api/v3/articles/comments": (3, None),
+    "/api/v2/articles/long2short": (1, None),
+    "/api/v2/sougou2wechat": (1, None),
+    "/api/v3/hotrank":         (1, None),
+    "/api/v3/weibo/search":    (1, None),
+    "/api/v3/weibo/detail":    (1, None),
+    "/api/v3/douyin/replies":  (1, None),
+}
+
+# 网络热榜渠道。文档里没有 6，别按 1~7 连续循环。
+HOTRANK_CHANNELS = {
+    1: "微博",
+    2: "知乎",
+    3: "百度",
+    4: "抖音",
+    5: "头条",
+    7: "B站",
 }
 
 # 不在上表里的接口，统一按这个频率发请求。
@@ -312,8 +341,10 @@ class CimidataClient:
 
     def account_detail(self, nickname: Optional[str] = None,
                        biz: Optional[str] = None) -> dict:
-        """公众号详情。nickname 和 biz 给一个即可，传 biz 更精确。
+        """公众号详情。新版文档只列 nickname；按 biz 查请用 account_basic()。
 
+        biz 参数是旧版文档的兼容用法，仍保留，但不要把它当主路径。
+        首次查新号可能返回 1004，客户端会等 60 秒重试一次。
         参考单价 0.04 元。
         """
         if not nickname and not biz:
@@ -337,9 +368,14 @@ class CimidataClient:
                        biz: Optional[str] = None) -> List[dict]:
         """某账号今天的发文。参考单价 0.04 元。
 
-        接口优先级是 nickname → biz → wxid，都给会按这个顺序命中。
-        **推荐直接传 wxid**，避免昵称重名或查不到。
+        新版文档要求 wxid 和 nickname 至少给一个，并且**优先用 wxid**；
+        biz 是旧版文档的兼容参数，新版没列，尽量别用。
+        用 nickname 首次查询可能返回错误，客户端会等 60 秒重试一次
+        （新版文档建议约 30 秒，这里统一按更保守的等待时间）。
+        限流 1 次/秒。
         """
+        if not (wxid or nickname or biz):
+            raise ValueError("wxid 和 nickname 至少给一个（biz 是旧版兼容参数）")
         body = {}
         if nickname:
             body["nickname"] = nickname
@@ -354,11 +390,16 @@ class CimidataClient:
                          last_id: Optional[str] = None) -> dict:
         """历史发文单页。参考单价 0.05 元。
 
+        新版文档只列 wxid + last_id；nickname / account_id 是旧版兼容参数，
+        新项目请直接用 wxid。首次查询可能失败，客户端会等 60 秒重试一次。
         返回 {"items": [...], "last_id": "游标"}，last_id 为 None 表示到底了。
-        最长响应时间 15 秒——客户端超时必须 ≥ 20 秒。
+        最长响应时间 15 秒（旧版文档）——客户端超时必须 ≥ 20 秒。
+        限流 3 次/秒 + 120 次/分钟（旧版文档，客户端保守保留）。
 
         大多数场景直接用 iter_articles_history() 自动翻页。
         """
+        if not (wxid or nickname or account_id):
+            raise ValueError("wxid / nickname / account_id 至少要给一个；新项目请直接用 wxid")
         body: Dict[str, Any] = {}
         if wxid:
             body["wxid"] = wxid
@@ -426,6 +467,7 @@ class CimidataClient:
         read_num=阅读数, old_like_num=点赞数, like_num=在看数。
         注意 like_num 是在看不是点赞，命名反直觉。
         失败抛 6021（不计费，客户端会自动重试）。
+        限流 3 次/秒；旧版文档另有 120 次/分钟，客户端保守保留。
         """
         return self.request("POST", "/api/v2/articles/data", body={"url": url})
 
@@ -470,6 +512,8 @@ class CimidataClient:
         """文章评论单页。参考单价 0.03 元。
 
         返回 {"comments": [...], "buffer": "游标"}，buffer 为空表示没有下一页。
+        新版文档的请求参数只列了 url，buffer 翻页是旧版用法，客户端保留；
+        如果翻页不生效，就每次重新请求并按评论内容去重。
         """
         body: Dict[str, Any] = {"url": url}
         if buffer:
@@ -496,26 +540,233 @@ class CimidataClient:
     # ------------------------------------------------------------------
 
     def hot_articles(self, category: Optional[str] = None, read_num: Optional[int] = None,
-                     last_id: Optional[int] = None) -> dict:
-        """微信爆款文章。参考单价 0.10 元。每页 20 条。"""
+                     last_id: Optional[int] = None,
+                     published_at: Optional[str] = None) -> dict:
+        """微信爆款文章。参考单价 0.10 元。每页 20 条。
+
+        category 是字符串分类（keji / caijing / ai ...）；published_at 传最早的发布时间。
+        注意 copyright_stat 的口径在新旧文档里不一致，别硬编码判断原创。
+        """
         body: Dict[str, Any] = {}
         if category:
             body["category"] = category
         if read_num:
             body["read_num"] = read_num
+        if published_at:
+            body["published_at"] = published_at
         if last_id:
             body["last_id"] = last_id
         return self.request("POST", "/api/v2/hot/articles", body=body) or {}
 
     def hot_10w_articles(self, category: Optional[str] = None,
-                         last_id: Optional[int] = None) -> dict:
-        """10w+ 爆款文章（阅读量固定 ≥ 100000）。参考单价 0.10 元。"""
+                         last_id: Optional[int] = None,
+                         published_at: Optional[str] = None) -> dict:
+        """10w+ 爆款文章（阅读量固定 ≥ 100000）。参考单价 0.10 元。
+
+        category 是字符串分类；不支持 read_num。published_at 传最早的发布时间。
+        """
         body: Dict[str, Any] = {}
         if category:
             body["category"] = category
+        if published_at:
+            body["published_at"] = published_at
         if last_id:
             body["last_id"] = last_id
         return self.request("POST", "/api/v2/10w/articles", body=body) or {}
+
+    def toutiao_hot_articles(self, category: Optional[int] = None,
+                             read_num: Optional[int] = None,
+                             published_at: Optional[str] = None,
+                             last_id: Optional[int] = None) -> dict:
+        """头条爆款文章。参考单价 0.10 元。
+
+        category 是整数分类（1=军事, 7=科技, 8=财经 ...），别套用微信的字符串分类。
+        返回 {"items": [...], "last_id": ...}，last_id 为 None 表示到底。
+        """
+        body: Dict[str, Any] = {}
+        if category is not None:
+            body["category"] = category
+        if read_num:
+            body["read_num"] = read_num
+        if published_at:
+            body["published_at"] = published_at
+        if last_id:
+            body["last_id"] = last_id
+        return self.request("POST", "/api/v2/hot/tt/articles", body=body) or {}
+
+    # ------------------------------------------------------------------
+    # 网络热榜
+    # ------------------------------------------------------------------
+
+    def hotrank(self, channel_id: int) -> List[dict]:
+        """主流平台热点榜单。参考单价 0.01 元。限流 1 次/秒。
+
+        channel_id：1=微博, 2=知乎, 3=百度, 4=抖音, 5=头条, 7=B站（没有 6）。
+        返回的是裸数组。hot 字段是字符串，可能带前后空格，转数字前先 strip()。
+        """
+        try:
+            channel_id = int(channel_id)
+        except (TypeError, ValueError):
+            raise ValueError("channel_id 必须是整数")
+        if channel_id not in HOTRANK_CHANNELS:
+            raise ValueError("未知的 channel_id：%s。支持：%s" % (
+                channel_id, ", ".join("%s=%s" % (k, v) for k, v in sorted(HOTRANK_CHANNELS.items()))))
+        return self.request("GET", "/api/v3/hotrank", params={"channel_id": channel_id}) or []
+
+    # ------------------------------------------------------------------
+    # 微博
+    # ------------------------------------------------------------------
+
+    def weibo_search(self, keyword: str) -> dict:
+        """微博关键词搜索。参考单价 0.04 元。限流 1 QPS。
+
+        返回 {"keyword": ..., "total": ..., "items": [...]}。
+        items 里的 text 可能是截断的；is_long_text=true 时再调 weibo_detail()。
+        """
+        return self.request("POST", "/api/v3/weibo/search",
+                            body={"keyword": keyword}) or {}
+
+    def weibo_detail(self, mid: str) -> dict:
+        """微博详情。参考单价 0.01 元。限流 1 QPS。
+
+        返回完整正文 text / raw_text，以及 reposts_count / comments_count / attitudes_count。
+        """
+        return self.request("POST", "/api/v3/weibo/detail", body={"mid": mid}) or {}
+
+    # ------------------------------------------------------------------
+    # 抖音
+    # ------------------------------------------------------------------
+
+    def douyin_detail(self, aweme_id: str) -> dict:
+        """抖音作品详情。参考单价 0.02 元。
+
+        create_time 是 Unix 秒级时间戳；统计字段在 statistics 里。
+        """
+        return self.request("POST", "/api/v3/douyin/detail",
+                            body={"aweme_id": aweme_id}) or {}
+
+    def douyin_user_posts(self, sec_uid: str, cursor: Optional[Any] = None) -> dict:
+        """抖音用户作品列表单页。参考单价 0.10 元。
+
+        返回 {"total", "has_more", "cursor", "count", "awemes"}。
+        has_more=1 时把返回的 cursor 传给下一次请求。
+        """
+        body: Dict[str, Any] = {"sec_uid": sec_uid}
+        if cursor is not None:
+            body["cursor"] = cursor
+        return self.request("POST", "/api/v3/douyin/user/posts", body=body) or {}
+
+    def iter_douyin_user_posts(self, sec_uid: str,
+                               max_pages: Optional[int] = None) -> Iterator[dict]:
+        """抖音用户作品列表，逐条 yield，自动翻页。每页 0.10 元。"""
+        cursor = None
+        page = 0
+        while max_pages is None or page < max_pages:
+            result = self.douyin_user_posts(sec_uid, cursor=cursor)
+            items = result.get("awemes") or []
+            for item in items:
+                yield item
+            page += 1
+            if not result.get("has_more"):
+                return
+            next_cursor = result.get("cursor")
+            if next_cursor is None or next_cursor == cursor:
+                return
+            cursor = next_cursor
+
+    def douyin_comments(self, aweme_id: str, cursor: Optional[Any] = None) -> dict:
+        """抖音作品评论单页。参考单价 0.04 元。
+
+        返回 {"total", "has_more", "cursor", "count", "comments"}。
+        comments[].cid 是评论 ID，查回复时要用它。
+        """
+        body: Dict[str, Any] = {"aweme_id": aweme_id}
+        if cursor is not None:
+            body["cursor"] = cursor
+        return self.request("POST", "/api/v3/douyin/comments", body=body) or {}
+
+    def iter_douyin_comments(self, aweme_id: str,
+                             max_pages: Optional[int] = None) -> Iterator[dict]:
+        """抖音作品评论，逐条 yield，自动翻页。每页 0.04 元。"""
+        cursor = None
+        page = 0
+        while max_pages is None or page < max_pages:
+            result = self.douyin_comments(aweme_id, cursor=cursor)
+            items = result.get("comments") or []
+            for item in items:
+                yield item
+            page += 1
+            if not result.get("has_more"):
+                return
+            next_cursor = result.get("cursor")
+            if next_cursor is None or next_cursor == cursor:
+                return
+            cursor = next_cursor
+
+    def douyin_replies(self, aweme_id: str, comment_id: str,
+                       cursor: Optional[Any] = None) -> dict:
+        """抖音评论回复单页。参考单价 0.02 元。限流 1 QPS。
+
+        comment_id 取「抖音评论列表」返回的 comments[].cid。
+        返回 {"total", "has_more", "cursor", "count", "replies"}。
+        """
+        body: Dict[str, Any] = {"aweme_id": aweme_id, "comment_id": comment_id}
+        if cursor is not None:
+            body["cursor"] = cursor
+        return self.request("POST", "/api/v3/douyin/replies", body=body) or {}
+
+    def iter_douyin_replies(self, aweme_id: str, comment_id: str,
+                            max_pages: Optional[int] = None) -> Iterator[dict]:
+        """抖音评论回复，逐条 yield，自动翻页。每页 0.02 元。"""
+        cursor = None
+        page = 0
+        while max_pages is None or page < max_pages:
+            result = self.douyin_replies(aweme_id, comment_id, cursor=cursor)
+            items = result.get("replies") or []
+            for item in items:
+                yield item
+            page += 1
+            if not result.get("has_more"):
+                return
+            next_cursor = result.get("cursor")
+            if next_cursor is None or next_cursor == cursor:
+                return
+            cursor = next_cursor
+
+    def douyin_search(self, keyword: str, cursor: Optional[Any] = None,
+                      search_id: Optional[str] = None) -> dict:
+        """抖音作品关键词搜索单页。参考单价 0.10 元。
+
+        返回 {"awemes", "count", "cursor", "has_more", "search_id", "total"}。
+        第二页起要把上一页的 cursor 和 search_id 一起带上。
+        """
+        body: Dict[str, Any] = {"keyword": keyword}
+        if cursor is not None:
+            body["cursor"] = cursor
+        if search_id:
+            body["search_id"] = search_id
+        return self.request("POST", "/api/v3/douyin/search", body=body) or {}
+
+    def iter_douyin_search(self, keyword: str,
+                           max_pages: Optional[int] = None) -> Iterator[dict]:
+        """抖音作品搜索，逐条 yield，自动翻页。每页 0.10 元。"""
+        cursor = None
+        search_id = None
+        page = 0
+        while max_pages is None or page < max_pages:
+            result = self.douyin_search(keyword, cursor=cursor, search_id=search_id)
+            items = result.get("awemes") or []
+            for item in items:
+                yield item
+            page += 1
+            if not result.get("has_more"):
+                return
+            next_cursor = result.get("cursor")
+            next_search_id = result.get("search_id") or search_id
+            if next_cursor is None or next_cursor == cursor:
+                return
+            cursor = next_cursor
+            search_id = next_search_id
 
     # ------------------------------------------------------------------
     # 链接转换
@@ -542,10 +793,31 @@ class CimidataClient:
     def balance(self) -> dict:
         """查余额。免费。返回 {balance, month_fee, last_30d_fee}，值是整数分，除以 100 即元（912 = 9.12 元）。
 
+        新版文档只列了 balance；month_fee / last_30d_fee 是旧版字段，有就取。
         计费接口的响应会直接把 balance 放在 self.last_balance，
         日常监控用那个就行，不用额外调这个接口。
         """
         return self.request("GET", "/api/v2/user/balance") or {}
+
+    def expense(self, page: int = 1, size: int = 50,
+                start_at: Optional[str] = None, end_at: Optional[str] = None,
+                endpoint_no: Optional[int] = None,
+                next_id: Optional[int] = None) -> dict:
+        """查消费明细。免费。
+
+        **这是旧版文档的接口，新版文档和价目表都没有列**，先确认账号还能调用；
+        不可用就改用余额变化或官网账单核对成本。fee 为负数表示扣费。
+        """
+        params: Dict[str, Any] = {"page": page, "size": size}
+        if start_at:
+            params["start_at"] = start_at
+        if end_at:
+            params["end_at"] = end_at
+        if endpoint_no is not None:
+            params["endpoint_no"] = endpoint_no
+        if next_id is not None:
+            params["next_id"] = next_id
+        return self.request("GET", "/api/v2/user/expense", params=params) or {}
 
 
 def _demo(app_id: str, app_secret: str, keyword: str) -> None:
